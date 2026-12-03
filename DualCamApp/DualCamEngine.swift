@@ -17,8 +17,16 @@ enum LayoutStyle {
 
 enum VideoQualityPreset {
     case high1080p30
+    case high1080p60
     case ultra4K30
     case ultra4K60
+}
+
+/// 画幅（竖屏）：全屏 9:16 / 3:4 / 1:1，通过改变合成画布尺寸实现（合成器对主画面做 aspect-fill 裁剪，不拉伸）
+enum AspectStyle {
+    case full
+    case ratio4x3
+    case square
 }
 
 final class DualCamEngine: NSObject {
@@ -67,6 +75,56 @@ final class DualCamEngine: NSObject {
         swapMain: false
     )
     var qualityPreset: VideoQualityPreset = .ultra4K30
+    var aspectStyle: AspectStyle = .full
+    /// 拍照闪光（仅后置；captureDualPhoto 时应用）
+    var photoFlashOn: Bool = false
+
+    /// 当前画幅下预览合成画布（宽固定 1080）
+    var previewCanvasSize: CGSize {
+        switch aspectStyle {
+        case .full: return CGSize(width: 1080, height: 1920)
+        case .ratio4x3: return CGSize(width: 1080, height: 1440)
+        case .square: return CGSize(width: 1080, height: 1080)
+        }
+    }
+
+    /// 当前画幅下录制画布（宽与当前档位一致，高按画幅换算）
+    var recordingCanvasSize: CGSize {
+        switch aspectStyle {
+        case .full: return outputSize
+        case .ratio4x3: return CGSize(width: outputSize.width, height: outputSize.width * 4 / 3)
+        case .square: return CGSize(width: outputSize.width, height: outputSize.width)
+        }
+    }
+
+    /// 双摄同开时系统是否允许实况照片（多摄会话下通常为 false）
+    var isLivePhotoSupported: Bool {
+        backPhotoOutput.isLivePhotoCaptureSupported && frontPhotoOutput.isLivePhotoCaptureSupported
+    }
+
+    /// 后置手电筒（视频模式补光）。成功返回 true；设备无闪光灯或多摄下不可用返回 false。
+    func setTorch(on: Bool) -> Bool {
+        guard let device = backDevice, device.hasTorch else { return false }
+        do {
+            try device.lockForConfiguration()
+            device.torchMode = on ? .on : .off
+            device.unlockForConfiguration()
+            return device.torchMode == (on ? .on : .off)
+        } catch {
+            return false
+        }
+    }
+
+    /// 双路同步变焦（数字变焦，按各设备可用范围钳制）
+    func setZoomFactor(_ factor: CGFloat) {
+        for device in [backDevice, frontDevice] {
+            guard let device = device else { continue }
+            let clamped = min(max(factor, device.minAvailableVideoZoomFactor), device.maxAvailableVideoZoomFactor)
+            try? device.lockForConfiguration()
+            device.videoZoomFactor = clamped
+            device.unlockForConfiguration()
+        }
+    }
 
     weak var previewDelegate: DualCamPreviewDelegate?
 
@@ -188,6 +246,10 @@ final class DualCamEngine: NSObject {
             targetDimensions = CMVideoDimensions(width: 1920, height: 1080)
             targetFPS = 30
             outputSize = CGSize(width: 1080, height: 1920)
+        case .high1080p60:
+            targetDimensions = CMVideoDimensions(width: 1920, height: 1080)
+            targetFPS = 60
+            outputSize = CGSize(width: 1080, height: 1920)
         case .ultra4K30:
             targetDimensions = CMVideoDimensions(width: 3840, height: 2160)
             targetFPS = 30
@@ -258,6 +320,9 @@ final class DualCamEngine: NSObject {
     func captureDualPhoto(delegate: AVCapturePhotoCaptureDelegate) {
         let backSettings = AVCapturePhotoSettings()
         backSettings.photoQualityPrioritization = .quality
+        if backPhotoOutput.supportedFlashModes.contains(.on) {
+            backSettings.flashMode = photoFlashOn ? .on : .off
+        }
         backPhotoOutput.capturePhoto(with: backSettings, delegate: delegate)
 
         let frontSettings = AVCapturePhotoSettings()
@@ -269,13 +334,14 @@ final class DualCamEngine: NSObject {
     func startRecording(to fileURL: URL, bitrate: Int = 28_000_000) throws {
         let writer = try AVAssetWriter(outputURL: fileURL, fileType: .mov)
 
+        let canvas = recordingCanvasSize
         let videoSettings: [String: Any] = [
             AVVideoCodecKey: AVVideoCodecType.hevc,
-            AVVideoWidthKey: Int(outputSize.width),
-            AVVideoHeightKey: Int(outputSize.height),
+            AVVideoWidthKey: Int(canvas.width),
+            AVVideoHeightKey: Int(canvas.height),
             AVVideoCompressionPropertiesKey: [
                 AVVideoAverageBitRateKey: bitrate,
-                AVVideoExpectedFrameRateKey: qualityPreset == .ultra4K60 ? 60 : 30
+                AVVideoExpectedFrameRateKey: (qualityPreset == .ultra4K60 || qualityPreset == .high1080p60) ? 60 : 30
             ]
         ]
         let vInput = AVAssetWriterInput(mediaType: .video, outputSettings: videoSettings)
@@ -283,8 +349,8 @@ final class DualCamEngine: NSObject {
 
         let sourcePixelBufferAttributes: [String: Any] = [
             kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA,
-            kCVPixelBufferWidthKey as String: Int(outputSize.width),
-            kCVPixelBufferHeightKey as String: Int(outputSize.height),
+            kCVPixelBufferWidthKey as String: Int(canvas.width),
+            kCVPixelBufferHeightKey as String: Int(canvas.height),
             kCVPixelBufferMetalCompatibilityKey as String: true
         ]
         let adaptor = AVAssetWriterInputPixelBufferAdaptor(
@@ -387,7 +453,11 @@ final class DualCamEngine: NSObject {
         switch layoutStyle {
         case .pictureInPicture(let pipRect, let swap):
             swapMain = swap
-            style = MetalCompositor.Style(mode: .pictureInPicture, pipRectNormalized: pipRect)
+            // 小窗描边：黑色发丝线（iPhone 17 双摄录制同款细线），宽度随画布约 0.3%
+            style = MetalCompositor.Style(mode: .pictureInPicture,
+                                          pipRectNormalized: pipRect,
+                                          borderWidth: Float(max(2, canvasSize.width * 0.003)),
+                                          borderColor: SIMD4<Float>(0, 0, 0, 1))
         case .splitVertical(let swap):
             swapMain = swap
             style = MetalCompositor.Style(mode: .splitVertical, pipRectNormalized: .zero)
@@ -519,8 +589,8 @@ extension DualCamEngine: AVCaptureVideoDataOutputSampleBufferDelegate, AVCapture
 
         guard let bBuf = backBuf, let fBuf = frontBuf else { return }
 
-        // 1. 预览合成（可按需传屏幕或取景器分辨率以省电）
-        if let previewBuf = renderComposite(backBuffer: bBuf, frontBuffer: fBuf, canvasSize: CGSize(width: 1080, height: 1920)) {
+        // 1. 预览合成（画布尺寸随当前画幅）
+        if let previewBuf = renderComposite(backBuffer: bBuf, frontBuffer: fBuf, canvasSize: previewCanvasSize) {
             previewDelegate?.dualCamEngine(self, didOutputPreviewPixelBuffer: previewBuf)
         }
 
@@ -532,7 +602,7 @@ extension DualCamEngine: AVCaptureVideoDataOutputSampleBufferDelegate, AVCapture
                   let adaptor = pixelBufferAdaptor,
                   let vInput = videoWriterInput,
                   vInput.isReadyForMoreMediaData,
-                  let recordBuf = renderComposite(backBuffer: bBuf, frontBuffer: fBuf, canvasSize: outputSize) else {
+                  let recordBuf = renderComposite(backBuffer: bBuf, frontBuffer: fBuf, canvasSize: recordingCanvasSize) else {
                 return
             }
 
