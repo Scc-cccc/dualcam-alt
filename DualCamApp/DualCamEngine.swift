@@ -128,14 +128,12 @@ final class DualCamEngine: NSObject {
 
     weak var previewDelegate: DualCamPreviewDelegate?
 
-    override init?() {
-        guard AVCaptureMultiCamSession.isMultiCamSupported,
-              let device = MTLCreateSystemDefaultDevice(),
-              let queue = device.makeCommandQueue() else {
-            return nil
-        }
+    // NSObject 的 init 非可失败，不能用 init?；调用方（ViewController）已先查 isMultiCamSupported，
+    // 且所有支持多摄的 iPhone 都有 Metal 设备，这里直接取用。
+    override init() {
+        let device = MTLCreateSystemDefaultDevice()!
         self.metalDevice = device
-        self.commandQueue = queue
+        self.commandQueue = device.makeCommandQueue()!
         self.ciContext = CIContext(mtlDevice: device, options: [.cacheIntermediates: false])
 
         super.init()
@@ -291,15 +289,15 @@ final class DualCamEngine: NSObject {
             return dims.width >= dimensions.width && dims.height >= dimensions.height && supportsFPS
         }
 
-        // 优先选择分辨率最接近目标且硬件开销较低的格式
-        return candidates.sorted { lhs, rhs in
+        // 优先选择分辨率最接近目标的格式（显式类型标注，避免新编译器推断失败；同宽时取较低高度以省带宽）
+        return candidates.sorted(by: { (lhs: AVCaptureDevice.Format, rhs: AVCaptureDevice.Format) -> Bool in
             let lDims = CMVideoFormatDescriptionGetDimensions(lhs.formatDescription)
             let rDims = CMVideoFormatDescriptionGetDimensions(rhs.formatDescription)
             let lDiff = abs(Int(lDims.width) - Int(dimensions.width))
             let rDiff = abs(Int(rDims.width) - Int(dimensions.width))
             if lDiff != rDiff { return lDiff < rDiff }
-            return lhs.hardwareCost < rhs.hardwareCost
-        }.first
+            return lDims.height < rDims.height
+        }).first
     }
 
     func startRunning() {
@@ -341,7 +339,8 @@ final class DualCamEngine: NSObject {
             AVVideoHeightKey: Int(canvas.height),
             AVVideoCompressionPropertiesKey: [
                 AVVideoAverageBitRateKey: bitrate,
-                AVVideoExpectedFrameRateKey: (qualityPreset == .ultra4K60 || qualityPreset == .high1080p60) ? 60 : 30
+                // 新 SDK 里 AVVideoExpectedFrameRateKey 常量不可见，用其等值字符串键（写入器按字符串读键，行为一致）
+                "AVVideoExpectedFrameRateKey": (qualityPreset == .ultra4K60 || qualityPreset == .high1080p60) ? 60 : 30
             ]
         ]
         let vInput = AVAssetWriterInput(mediaType: .video, outputSettings: videoSettings)

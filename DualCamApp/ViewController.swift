@@ -376,10 +376,7 @@ final class ViewController: UIViewController {
                         self.showStatus("这台设备不支持双摄同开")
                         return
                     }
-                    guard let engine = DualCamEngine() else {
-                        self.showStatus("引擎初始化失败")
-                        return
-                    }
+                    let engine = DualCamEngine()
                     engine.previewDelegate = self
                     engine.configureSession()
                     engine.startRunning()

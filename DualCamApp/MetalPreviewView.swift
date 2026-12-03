@@ -54,8 +54,8 @@ final class MetalPreviewView: MTKView {
         let buffer = currentBuffer
         bufferLock.unlock()
         guard let buffer = buffer,
-              let drawable = currentDrawable,
-              let texture = drawable.texture else { return }
+              let drawable = currentDrawable else { return }
+        let texture = drawable.texture // 新 SDK 中 texture 为非可选
 
         var image = CIImage(cvPixelBuffer: buffer)
         // aspect-fill：按较大比例缩放后居中裁剪到 drawable 尺寸
