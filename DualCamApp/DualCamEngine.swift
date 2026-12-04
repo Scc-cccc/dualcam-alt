@@ -341,9 +341,11 @@ final class DualCamEngine: NSObject {
             AVVideoWidthKey: Int(canvas.width),
             AVVideoHeightKey: Int(canvas.height),
             AVVideoCompressionPropertiesKey: [
-                AVVideoAverageBitRateKey: bitrate,
-                // 新 SDK 里 AVVideoExpectedFrameRateKey 常量不可见，用其等值字符串键（写入器按字符串读键，行为一致）
-                "AVVideoExpectedFrameRateKey": (qualityPreset == .ultra4K60 || qualityPreset == .high1080p60) ? 60 : 30
+                AVVideoAverageBitRateKey: bitrate
+                // 注意：不要再加帧率键。新 SDK 已移除 AVVideoExpectedFrameRateKey 常量，
+                // 之前用等值字符串键代替，2026-12-04 崩溃日志证实 AVAssetWriterInput 初始化时
+                // 校验设置字典会因这个键抛 NSInvalidArgumentException（一点录制就闪退）。
+                // 帧率由帧时间戳决定，写入器不需要这个提示键。
             ]
         ]
         let vInput = AVAssetWriterInput(mediaType: .video, outputSettings: videoSettings)
