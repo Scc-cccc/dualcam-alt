@@ -78,6 +78,10 @@ final class DualCamEngine: NSObject {
     var aspectStyle: AspectStyle = .full
     /// 拍照闪光（仅后置；captureDualPhoto 时应用）
     var photoFlashOn: Bool = false
+    /// 双摄模式开关：关掉后只用一台摄像头拍摄（单摄模式）
+    var dualModeEnabled: Bool = true
+    /// 单摄模式下使用哪台摄像头（前后切换改这个）
+    var singleCameraPosition: AVCaptureDevice.Position = .back
 
     /// 当前画幅下预览合成画布（宽固定 1080）
     var previewCanvasSize: CGSize {
@@ -104,6 +108,8 @@ final class DualCamEngine: NSObject {
 
     /// 后置手电筒（视频模式补光）。成功返回 true；设备无闪光灯或多摄下不可用返回 false。
     func setTorch(on: Bool) -> Bool {
+        // 单摄前置时不该点亮后置手电筒
+        if !dualModeEnabled && singleCameraPosition == .front { return false }
         guard let device = backDevice, device.hasTorch else { return false }
         do {
             try device.lockForConfiguration()
@@ -331,6 +337,20 @@ final class DualCamEngine: NSObject {
         frontPhotoOutput.capturePhoto(with: frontSettings, delegate: delegate)
     }
 
+    // MARK: - 拍照（单摄模式：只拍当前摄像头）
+    func captureSinglePhoto(position: AVCaptureDevice.Position, delegate: AVCapturePhotoCaptureDelegate) {
+        let settings = AVCapturePhotoSettings()
+        settings.photoQualityPrioritization = .quality
+        if position == .back {
+            if backPhotoOutput.supportedFlashModes.contains(.on) {
+                settings.flashMode = photoFlashOn ? .on : .off
+            }
+            backPhotoOutput.capturePhoto(with: settings, delegate: delegate)
+        } else {
+            frontPhotoOutput.capturePhoto(with: settings, delegate: delegate)
+        }
+    }
+
     // MARK: - 视频录制（高画质 HEVC + 音画写入）
     func startRecording(to fileURL: URL, bitrate: Int = 28_000_000) throws {
         let writer = try AVAssetWriter(outputURL: fileURL, fileType: .mov)
@@ -476,6 +496,41 @@ final class DualCamEngine: NSObject {
         return renderCompositeFallback(backBuffer: backBuffer, frontBuffer: frontBuffer, canvasSize: canvasSize, target: target)
     }
 
+    /// 单摄合成：单路画面铺满画布（CoreImage 缩放；缓冲与画布同为竖屏比例，不变形）
+    private func renderSingle(buffer: CVPixelBuffer, canvasSize: CGSize) -> CVPixelBuffer? {
+        var outBuffer: CVPixelBuffer?
+        let attrs: [String: Any] = [
+            kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA,
+            kCVPixelBufferWidthKey as String: Int(canvasSize.width),
+            kCVPixelBufferHeightKey as String: Int(canvasSize.height),
+            kCVPixelBufferMetalCompatibilityKey as String: true
+        ]
+        CVPixelBufferCreate(kCFAllocatorDefault, Int(canvasSize.width), Int(canvasSize.height), kCVPixelFormatType_32BGRA, attrs as CFDictionary, &outBuffer)
+        guard let target = outBuffer else { return nil }
+        let ci = CIImage(cvPixelBuffer: buffer)
+        let scaled = ci.transformed(by: CGAffineTransform(
+            scaleX: canvasSize.width / ci.extent.width,
+            y: canvasSize.height / ci.extent.height
+        ))
+        ciContext.render(scaled, to: target)
+        return target
+    }
+
+    /// 把一帧画面写进录像文件（开始时间以第一帧的时间戳为准）
+    private func appendRecordFrame(_ buffer: CVPixelBuffer, pts: CMTime) {
+        bufferLock.lock()
+        defer { bufferLock.unlock() }
+        guard let writer = assetWriter,
+              let adaptor = pixelBufferAdaptor,
+              let vInput = videoWriterInput,
+              vInput.isReadyForMoreMediaData else { return }
+        if !hasStartedSessionTime {
+            writer.startSession(atSourceTime: pts)
+            hasStartedSessionTime = true
+        }
+        adaptor.append(buffer, withPresentationTime: pts)
+    }
+
     /// CoreImage 回退路径（Metal 合成不可用时使用，逻辑与最初版本一致）
     private func renderCompositeFallback(backBuffer: CVPixelBuffer,
                                          frontBuffer: CVPixelBuffer,
@@ -591,34 +646,41 @@ extension DualCamEngine: AVCaptureVideoDataOutputSampleBufferDelegate, AVCapture
         let recording = isRecording
         bufferLock.unlock()
 
-        guard let bBuf = backBuf, let fBuf = frontBuf else { return }
+        let dual = dualModeEnabled
+        let activePosition = singleCameraPosition
 
-        // 每帧合成都会新建像素缓冲，用 autoreleasepool 及时释放，防 4K 录制时内存暴涨被系统杀掉。
-        autoreleasepool {
-            // 1. 预览合成（画布尺寸随当前画幅）
-            if let previewBuf = renderComposite(backBuffer: bBuf, frontBuffer: fBuf, canvasSize: previewCanvasSize) {
-                previewDelegate?.dualCamEngine(self, didOutputPreviewPixelBuffer: previewBuf)
+        if dual {
+            guard let bBuf = backBuf, let fBuf = frontBuf else { return }
+            // 每帧合成都会新建像素缓冲，用 autoreleasepool 及时释放，防 4K 录制时内存暴涨被系统杀掉。
+            autoreleasepool {
+                // 1. 预览合成（画布尺寸随当前画幅）
+                if let previewBuf = renderComposite(backBuffer: bBuf, frontBuffer: fBuf, canvasSize: previewCanvasSize) {
+                    previewDelegate?.dualCamEngine(self, didOutputPreviewPixelBuffer: previewBuf)
+                }
+                // 2. 录制写帧：只以后置路的回调为准写一帧。
+                // 原写法前后两路回调各写一帧：写入器每秒收到约 2 倍帧，两路时间戳交错不单调，
+                // 4K 下还翻倍了合成与编码负载（build #2/#3 时代录制闪退的可疑点之一）。
+                if recording, output === backVideoOutput {
+                    if let recordBuf = renderComposite(backBuffer: bBuf, frontBuffer: fBuf, canvasSize: recordingCanvasSize) {
+                        appendRecordFrame(recordBuf, pts: pts)
+                    }
+                }
             }
-
-            // 2. 高画质视频写入：只以后置路的回调为准写一帧。
-            // 原写法前后两路回调各写一帧：写入器每秒收到约 2 倍帧，两路时间戳来自不同时钟、
-            // 交错不单调，4K 下还翻倍了合成与编码负载，是视频模式才闪退的最可疑点。
-            if recording, output === backVideoOutput {
-                bufferLock.lock()
-                defer { bufferLock.unlock() }
-                guard let writer = assetWriter,
-                      let adaptor = pixelBufferAdaptor,
-                      let vInput = videoWriterInput,
-                      vInput.isReadyForMoreMediaData,
-                      let recordBuf = renderComposite(backBuffer: bBuf, frontBuffer: fBuf, canvasSize: recordingCanvasSize) else {
-                    return
+        } else {
+            // 单摄模式：只用当前摄像头的画面，录制由当前摄像头那路回调驱动写帧
+            let activeBuf = (activePosition == .back) ? backBuf : frontBuf
+            guard let aBuf = activeBuf else { return }
+            let isDriverOutput = (activePosition == .back && output === backVideoOutput)
+                || (activePosition == .front && output === frontVideoOutput)
+            autoreleasepool {
+                if let previewBuf = renderSingle(buffer: aBuf, canvasSize: previewCanvasSize) {
+                    previewDelegate?.dualCamEngine(self, didOutputPreviewPixelBuffer: previewBuf)
                 }
-
-                if !hasStartedSessionTime {
-                    writer.startSession(atSourceTime: pts)
-                    hasStartedSessionTime = true
+                if recording, isDriverOutput {
+                    if let recordBuf = renderSingle(buffer: aBuf, canvasSize: recordingCanvasSize) {
+                        appendRecordFrame(recordBuf, pts: pts)
+                    }
                 }
-                adaptor.append(recordBuf, withPresentationTime: pts)
             }
         }
     }

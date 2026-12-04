@@ -18,6 +18,7 @@ final class ViewController: UIViewController {
     private let flashButton = UIButton(type: .system)
     private let aspectButton = UIButton(type: .system)
     private let liveButton = UIButton(type: .system)
+    private let dualButton = UIButton(type: .system)
 
     // 顶部状态 / 计时
     private var statusPill: UIVisualEffectView!
@@ -42,6 +43,8 @@ final class ViewController: UIViewController {
     private var shutterInnerH: NSLayoutConstraint!
 
     // 右下
+    private var flipPill: UIVisualEffectView!
+    private let flipButton = UIButton(type: .system)
     private var qualityPill: UIVisualEffectView!
     private let qualityButton = UIButton(type: .system)
     private var zoomPill: UIVisualEffectView!
@@ -174,7 +177,9 @@ final class ViewController: UIViewController {
         setIcon(liveButton, symbol: "livephoto.slash")
         liveButton.addTarget(self, action: #selector(liveTapped), for: .touchUpInside)
         liveButton.alpha = 0.45
-        for button in [flashButton, aspectButton, liveButton] {
+        setIcon(dualButton, symbol: "rectangle.on.rectangle")
+        dualButton.addTarget(self, action: #selector(dualTapped), for: .touchUpInside)
+        for button in [flashButton, aspectButton, liveButton, dualButton] {
             button.translatesAutoresizingMaskIntoConstraints = false
             capsuleView.contentView.addSubview(button)
         }
@@ -194,7 +199,11 @@ final class ViewController: UIViewController {
             liveButton.centerYAnchor.constraint(equalTo: capsuleView.contentView.centerYAnchor),
             liveButton.widthAnchor.constraint(equalToConstant: 42),
             liveButton.heightAnchor.constraint(equalToConstant: 44),
-            liveButton.trailingAnchor.constraint(equalTo: capsuleView.contentView.trailingAnchor, constant: -6)
+            dualButton.leadingAnchor.constraint(equalTo: liveButton.trailingAnchor),
+            dualButton.centerYAnchor.constraint(equalTo: capsuleView.contentView.centerYAnchor),
+            dualButton.widthAnchor.constraint(equalToConstant: 42),
+            dualButton.heightAnchor.constraint(equalToConstant: 44),
+            dualButton.trailingAnchor.constraint(equalTo: capsuleView.contentView.trailingAnchor, constant: -6)
         ])
 
         // 顶部中央：状态胶囊（短暂出现）与录制计时胶囊
@@ -333,7 +342,23 @@ final class ViewController: UIViewController {
             zoomButtons.append(button)
         }
         updateZoomPill()
+
+        // 右下竖列最上方：前后摄像头切换圆钮（双摄时=主副画面互换，单摄时=切换摄像头）
+        flipPill = makeGlass(cornerRadius: 22)
+        view.addSubview(flipPill)
+        setIcon(flipButton, symbol: "arrow.triangle.2.circlepath.camera")
+        flipButton.addTarget(self, action: #selector(flipTapped), for: .touchUpInside)
+        flipButton.translatesAutoresizingMaskIntoConstraints = false
+        flipPill.contentView.addSubview(flipButton)
         NSLayoutConstraint.activate([
+            flipPill.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -16),
+            flipPill.bottomAnchor.constraint(equalTo: qualityPill.topAnchor, constant: -10),
+            flipPill.widthAnchor.constraint(equalToConstant: 44),
+            flipPill.heightAnchor.constraint(equalToConstant: 44),
+            flipButton.leadingAnchor.constraint(equalTo: flipPill.contentView.leadingAnchor),
+            flipButton.trailingAnchor.constraint(equalTo: flipPill.contentView.trailingAnchor),
+            flipButton.topAnchor.constraint(equalTo: flipPill.contentView.topAnchor),
+            flipButton.bottomAnchor.constraint(equalTo: flipPill.contentView.bottomAnchor),
             zoomPill.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -16),
             zoomPill.bottomAnchor.constraint(equalTo: view.safeAreaLayoutGuide.bottomAnchor, constant: -16),
             zoomPill.heightAnchor.constraint(equalToConstant: 34),
@@ -428,6 +453,38 @@ final class ViewController: UIViewController {
         updateFlashIcon()
     }
 
+    @objc private func dualTapped() {
+        guard let engine = engine else { return }
+        guard !isRecording else {
+            showStatus("录制中不能开关双摄，先停录")
+            return
+        }
+        engine.dualModeEnabled.toggle()
+        updateDualIcon()
+        showStatus(engine.dualModeEnabled ? "双摄模式开" : "双摄关，单摄拍摄")
+    }
+
+    @objc private func flipTapped() {
+        guard let engine = engine else { return }
+        guard !isRecording else {
+            showStatus("录制中不能切换摄像头，先停录")
+            return
+        }
+        if engine.dualModeEnabled {
+            swapMain.toggle()
+            applyLayout()
+            showStatus(swapMain ? "前置为主画面" : "后置为主画面")
+        } else {
+            engine.singleCameraPosition = (engine.singleCameraPosition == .back) ? .front : .back
+            showStatus(engine.singleCameraPosition == .back ? "已切换到后置摄像头" : "已切换到前置摄像头")
+        }
+    }
+
+    private func updateDualIcon() {
+        guard let engine = engine else { return }
+        dualButton.alpha = engine.dualModeEnabled ? 1.0 : 0.45
+    }
+
     @objc private func qualityTapped() {
         guard let engine = engine else { return }
         // 录制中换画质会中途改相机格式，与写入器画布脱节：先拦住，停录后再换。
@@ -470,7 +527,7 @@ final class ViewController: UIViewController {
                 torchOn = target
                 showStatus(torchOn ? "手电筒开" : "手电筒关")
             } else {
-                showStatus("手电筒在双摄模式下不可用")
+                showStatus("当前模式下手电筒不可用")
             }
         }
         updateFlashIcon()
@@ -545,7 +602,7 @@ final class ViewController: UIViewController {
     }
 
     private func capturePhoto(engine: DualCamEngine) {
-        photoCoordinator.begin(expectedCount: 2) { [weak self] dataList in
+        let saveCompletion: ([Data]) -> Void = { [weak self] dataList in
             guard let self = self else { return }
             if dataList.isEmpty {
                 DispatchQueue.main.async { self.showStatus("抓拍失败，没有拿到照片数据") }
@@ -564,7 +621,13 @@ final class ViewController: UIViewController {
                 }
             }
         }
-        engine.captureDualPhoto(delegate: photoCoordinator)
+        if engine.dualModeEnabled {
+            photoCoordinator.begin(expectedCount: 2, completion: saveCompletion)
+            engine.captureDualPhoto(delegate: photoCoordinator)
+        } else {
+            photoCoordinator.begin(expectedCount: 1, completion: saveCompletion)
+            engine.captureSinglePhoto(position: engine.singleCameraPosition, delegate: photoCoordinator)
+        }
     }
 
     private func toggleRecording(engine: DualCamEngine) {
@@ -656,7 +719,7 @@ final class ViewController: UIViewController {
     // MARK: - 小窗手势
 
     @objc private func handlePreviewTap(_ gesture: UITapGestureRecognizer) {
-        guard engine != nil else { return }
+        guard engine != nil, engine?.dualModeEnabled == true else { return }
         let point = gesture.location(in: previewView)
         let normalized = previewView.imageNormalizedPoint(from: point)
         if pipRect.contains(normalized) {
@@ -666,7 +729,7 @@ final class ViewController: UIViewController {
     }
 
     @objc private func handlePipDrag(_ gesture: UIPanGestureRecognizer) {
-        guard engine != nil else { return }
+        guard engine != nil, engine?.dualModeEnabled == true else { return }
         let point = gesture.location(in: previewView)
         let normalized = previewView.imageNormalizedPoint(from: point)
 
