@@ -430,6 +430,11 @@ final class ViewController: UIViewController {
 
     @objc private func qualityTapped() {
         guard let engine = engine else { return }
+        // 录制中换画质会中途改相机格式，与写入器画布脱节：先拦住，停录后再换。
+        guard !isRecording else {
+            showStatus("录制中不能换画质，先停录")
+            return
+        }
         qualityIndex = (qualityIndex + 1) % qualityPresets.count
         let item = qualityPresets[qualityIndex]
         engine.qualityPreset = item.preset

@@ -227,6 +227,9 @@ final class DualCamEngine: NSObject {
                     frontConn.videoRotationAngle = 90
                 }
                 if frontConn.isVideoMirroringSupported {
+                    // 与 v1 同一个闪退病因：连接默认 automaticallyAdjustsVideoMirroring == true，
+                    // 开着时直接设 isVideoMirrored 会抛 NSInvalidArgumentException，必须先关掉。
+                    frontConn.automaticallyAdjustsVideoMirroring = false
                     frontConn.isVideoMirrored = true
                 }
             }
@@ -588,28 +591,33 @@ extension DualCamEngine: AVCaptureVideoDataOutputSampleBufferDelegate, AVCapture
 
         guard let bBuf = backBuf, let fBuf = frontBuf else { return }
 
-        // 1. 预览合成（画布尺寸随当前画幅）
-        if let previewBuf = renderComposite(backBuffer: bBuf, frontBuffer: fBuf, canvasSize: previewCanvasSize) {
-            previewDelegate?.dualCamEngine(self, didOutputPreviewPixelBuffer: previewBuf)
-        }
-
-        // 2. 高画质视频写入
-        if recording {
-            bufferLock.lock()
-            defer { bufferLock.unlock() }
-            guard let writer = assetWriter,
-                  let adaptor = pixelBufferAdaptor,
-                  let vInput = videoWriterInput,
-                  vInput.isReadyForMoreMediaData,
-                  let recordBuf = renderComposite(backBuffer: bBuf, frontBuffer: fBuf, canvasSize: recordingCanvasSize) else {
-                return
+        // 每帧合成都会新建像素缓冲，用 autoreleasepool 及时释放，防 4K 录制时内存暴涨被系统杀掉。
+        autoreleasepool {
+            // 1. 预览合成（画布尺寸随当前画幅）
+            if let previewBuf = renderComposite(backBuffer: bBuf, frontBuffer: fBuf, canvasSize: previewCanvasSize) {
+                previewDelegate?.dualCamEngine(self, didOutputPreviewPixelBuffer: previewBuf)
             }
 
-            if !hasStartedSessionTime {
-                writer.startSession(atSourceTime: pts)
-                hasStartedSessionTime = true
+            // 2. 高画质视频写入：只以后置路的回调为准写一帧。
+            // 原写法前后两路回调各写一帧：写入器每秒收到约 2 倍帧，两路时间戳来自不同时钟、
+            // 交错不单调，4K 下还翻倍了合成与编码负载，是视频模式才闪退的最可疑点。
+            if recording, output === backVideoOutput {
+                bufferLock.lock()
+                defer { bufferLock.unlock() }
+                guard let writer = assetWriter,
+                      let adaptor = pixelBufferAdaptor,
+                      let vInput = videoWriterInput,
+                      vInput.isReadyForMoreMediaData,
+                      let recordBuf = renderComposite(backBuffer: bBuf, frontBuffer: fBuf, canvasSize: recordingCanvasSize) else {
+                    return
+                }
+
+                if !hasStartedSessionTime {
+                    writer.startSession(atSourceTime: pts)
+                    hasStartedSessionTime = true
+                }
+                adaptor.append(recordBuf, withPresentationTime: pts)
             }
-            adaptor.append(recordBuf, withPresentationTime: pts)
         }
     }
 }
